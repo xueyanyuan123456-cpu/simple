@@ -1,0 +1,325 @@
+name: build-zh
+
+# 非官方简体中文汉化版的构建流程。
+#
+# 设计原则：
+#   - 本仓库只存"补丁"（词典 + 脚本 + 本文件 + README + LICENSE），
+#     每次构建都现场拉指定版本的上游源码，叠上补丁再编译，不把上游代码存进来。
+#   - 不读取任何仓库 secret（只用 GitHub 自动提供的 GITHUB_TOKEN 做匿名拉取）。
+#   - 所有第三方 action 固定到具体 commit SHA；外部二进制固定版本 + sha256。
+#   - 任何一步失败就让整个 job 失败，不"跳过错误继续打包"。
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "上游 tag / 分支 / commit（默认 v5.10.0）"
+        required: true
+        default: v5.10.0
+        type: string
+      profile:
+        description: "cargo profile。dev-runtime = 不触发 release 专属的身份校验（推荐）；release = 需要真实的 VLM worker"
+        required: true
+        default: dev-runtime
+        type: choice
+        options:
+          - dev-runtime
+          - release
+      apply_translation:
+        description: "是否应用中文词典（关闭 = 纯上游，用于验证构建流程）"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: https://github.com/MikageSawatari/mimageviewer.git
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # 第三方二进制：版本 + 期望的 sha256（变了就报错，不静默使用）
+  PDFIUM_TAG: chromium/8193
+  PDFIUM_SHA256: 7af887b8d1644395b5b2f536c67e58c8901e6cd5d3ae78b6d1aa94e6cb92017f
+  FFMPEG_TAG: autobuild-2026-06-30-13-34
+  FFMPEG_ASSET: ffmpeg-n7.1.5-1-g7d0e842004-win64-lgpl-shared-7.1.zip
+  FFMPEG_SHA256: 03a8003e245c08df4277d7b0adc50b93a97ddd4a3aaafea21943c4384df59895
+  ORT_VERSION: 1.24.4
+
+jobs:
+  build:
+    name: build portable zip (zh-CN)
+    runs-on: windows-latest
+    timeout-minutes: 300
+
+    steps:
+      - name: 1. 取出补丁仓库
+        uses: actions/checkout@eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871 # v4.2.1
+        with:
+          fetch-depth: 1
+
+      - name: 2. 拉取指定上游版本
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ref = "${{ inputs.upstream_ref }}"
+          Write-Host "upstream ref = $ref"
+          git init --quiet upstream
+          git -C upstream remote add origin $env:UPSTREAM_REPO
+          git -C upstream -c core.longpaths=true fetch --depth 1 origin $ref
+          git -C upstream checkout --detach FETCH_HEAD
+          git -C upstream log -1 --format='resolved %H %ci %s'
+          # 记录实际 commit，方便报告里写清楚"这次是基于哪个上游版本"
+          $sha = (git -C upstream rev-parse HEAD).Trim()
+          "UPSTREAM_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 3. 叠放补丁文件（只覆盖词典/脚本，不动上游源码）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 只把补丁文件放进上游树，注意 PowerShell 的语义：
+          # Copy-Item <dir> <已存在的dir> 会变成 <dir>\<dir>，所以这里逐个文件复制。
+          New-Item -ItemType Directory -Force upstream\translations | Out-Null
+          Copy-Item -Force translations\* upstream\translations
+          Copy-Item -Force tools\apply_translation.py upstream\tools\
+          Write-Host "overlay done:"
+          Get-ChildItem upstream\translations, upstream\tools | Select-Object FullName
+
+      - name: 4. 准备 Rust 工具链（上游 rust-toolchain.toml 固定 1.100.0）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup show active-toolchain
+          rustup target add i686-pc-windows-msvc
+          rustup show
+
+      - name: 5. 准备 NASM 与 libclang（FFmpeg/LibRaw 编译需要）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # turbojpeg-sys / libavif 的 SIMD 汇编需要 NASM
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            $env:PATH = "C:\Program Files\NASM;$env:PATH"
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+          # ffmpeg-sys-the-third 用 bindgen，需要 libclang。沿用上游脚本的候选目录。
+          $candidates = @(
+            "$env:ProgramFiles\LLVM\bin",
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\18\BuildTools\VC\Tools\Llvm\x64\bin",
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\18\BuildTools\VC\Tools\Llvm\bin",
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\17\BuildTools\VC\Tools\Llvm\x64\bin",
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\17\BuildTools\VC\Tools\Llvm\bin"
+          )
+          $clang = $null
+          foreach ($dir in $candidates) {
+            if (Test-Path (Join-Path $dir 'libclang.dll')) { $clang = $dir; break }
+          }
+          if (-not $clang) {
+            $found = Get-ChildItem -Path 'C:\Program Files','C:\Program Files (x86)' -Filter libclang.dll -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($found) { $clang = $found.DirectoryName }
+          }
+          if (-not $clang) { throw 'libclang.dll 未找到：FFmpeg 绑定无法生成。请检查 runner 镜像的 LLVM 安装。' }
+          Write-Host "LIBCLANG_PATH=$clang"
+          "LIBCLANG_PATH=$clang" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          nasm -v
+
+      - name: "6a. vendor: PDFium（固定 tag + sha256）"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://github.com/bblanchon/pdfium-binaries/releases/download/$([uri]::EscapeDataString($env:PDFIUM_TAG))/pdfium-win-x64.tgz"
+          curl.exe -fsSL --retry 3 -o pdfium.tgz $url
+          $hash = (Get-FileHash pdfium.tgz -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:PDFIUM_SHA256) { throw "pdfium sha256 不匹配: $hash" }
+          New-Item -ItemType Directory -Force upstream\vendor\pdfium | Out-Null
+          tar -xzf pdfium.tgz -C upstream\vendor\pdfium
+          Get-ChildItem upstream\vendor\pdfium\bin
+
+      - name: "6b. vendor: ONNX Runtime（NuGet 固定版本）"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://globalcdn.nuget.org/packages/microsoft.ml.onnxruntime.directml.$env:ORT_VERSION.nupkg"
+          curl.exe -fsSL --retry 3 -o ort.nupkg $url
+          Copy-Item ort.nupkg ort.zip
+          Expand-Archive ort.zip -DestinationPath ort -Force
+          New-Item -ItemType Directory -Force upstream\vendor\ort | Out-Null
+          Copy-Item ort\runtimes\win-x64\native\onnxruntime.dll upstream\vendor\ort\
+          Copy-Item ort\runtimes\win-x64\native\onnxruntime_providers_shared.dll upstream\vendor\ort\
+          Get-ChildItem upstream\vendor\ort
+
+      - name: "6c. vendor: FFmpeg 7.1 LGPL shared（固定 autobuild tag + sha256）"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$env:FFMPEG_TAG/$env:FFMPEG_ASSET"
+          curl.exe -fsSL --retry 3 -o ffmpeg.zip $url
+          $hash = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:FFMPEG_SHA256) { throw "ffmpeg sha256 不匹配: $hash" }
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg -Force
+          $root = (Get-ChildItem ffmpeg -Directory | Select-Object -First 1).FullName
+          New-Item -ItemType Directory -Force upstream\vendor\ffmpeg | Out-Null
+          Copy-Item "$root\bin","$root\lib","$root\include" upstream\vendor\ffmpeg -Recurse -Force
+          Copy-Item "$root\LICENSE.txt" upstream\vendor\ffmpeg\LICENSE.txt
+          # build.rs 从这里读出"是哪个构建"，用于 LGPL 通知与版本显示
+          $env:FFMPEG_ASSET | Out-File -FilePath upstream\vendor\ffmpeg\VERSION -Encoding utf8 -NoNewline
+          Get-ChildItem upstream\vendor\ffmpeg\bin
+
+      - name: "6d. vendor: LibRaw / libavif（走上游脚本，源码 + sha256 已由上游固定）"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          bash scripts/setup-libraw.sh
+          bash scripts/setup-libavif.sh
+
+      - name: "6e. vendor: 32bit Susie worker（本项目源码编，设备无关）"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location upstream
+          cargo build --release --target i686-pc-windows-msvc -p mimageviewer-susie32
+          if ($LASTEXITCODE -ne 0) { throw 'susie worker 编译失败' }
+          New-Item -ItemType Directory -Force vendor\susie-worker | Out-Null
+          Copy-Item target\i686-pc-windows-msvc\release\mimageviewer-susie32.exe vendor\susie-worker\
+          Pop-Location
+
+      - name: 6f. 占位文件（只为过 build.rs 的存在性检查；永不进 zip）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # build.rs 在 Windows 目标上无条件要求这些路径存在（portable 只是不 include_bytes!）。
+          # 我们不打包模型 / VLM worker / VST3 host，所以用 0 字节占位让编译通过；
+          # 打包步骤只复制真实存在的文件，占位文件不会被带进产物。
+          $stubs = @(
+            'vendor\models\anime_classifier.onnx','vendor\models\dejpg.onnx','vendor\models\lama.onnx',
+            'vendor\models\migan.onnx','vendor\models\realcugan.onnx','vendor\models\realesrgan_x4plus.onnx',
+            'vendor\models\realesrgan_x4plus_anime_6b.onnx','vendor\models\4x_NMKD-Siax_200k.onnx',
+            'vendor\models\face_detection_yunet_2026may.onnx',
+            'vendor\vlm-worker\mimageviewer-vlm.exe',
+            'vendor\vst3-host\mimageviewer-vst3-host.exe'
+          )
+          foreach ($p in $stubs) {
+            $full = Join-Path 'upstream' $p
+            New-Item -ItemType Directory -Force (Split-Path -Parent $full) | Out-Null
+            if (-not (Test-Path $full)) { New-Item -ItemType File -Path $full | Out-Null }
+          }
+          Write-Host '占位文件已就绪（0 字节）'
+
+      - name: 7. 提取待翻译清单（基线，仅统计）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location upstream
+          python tools\apply_translation.py extract --root . --out translations\untranslated.json --exclude translations\exclude.json
+          if ($LASTEXITCODE -ne 0) { throw '提取失败' }
+          Pop-Location
+
+      - name: 8. 应用中文词典（生成覆盖率报告）
+        if: ${{ inputs.apply_translation }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location upstream
+          python tools\apply_translation.py apply --root . --dict translations\zh-CN.json --exclude translations\exclude.json --report-dir build
+          if ($LASTEXITCODE -ne 0) { throw '词典应用失败（占位符不一致或词典非法）' }
+          Pop-Location
+
+      - name: 9. 编译（core + 5 个子程序）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $profile = "${{ inputs.profile }}"
+          Push-Location upstream
+          $common = @('--target-dir', 'target-portable', '--profile', $profile)
+
+          Write-Host "=== core (features=portable) ==="
+          cargo build @common --bin mimageviewer-core --features portable
+          if ($LASTEXITCODE -ne 0) { throw 'core 编译失败' }
+
+          Write-Host "=== remote ==="
+          cargo build @common -p mimageviewer-remote --bin mimageviewer-remote --features embedded-web-assets
+          if ($LASTEXITCODE -ne 0) { throw 'remote 编译失败' }
+
+          Write-Host "=== epub-pdf ==="
+          cargo build @common -p epub-pdf-worker --bin mimageviewer-epub-pdf
+          if ($LASTEXITCODE -ne 0) { throw 'epub-pdf 编译失败' }
+
+          Write-Host "=== mcp ==="
+          cargo build @common -p mimageviewer-mcp --bin mimageviewer-mcp
+          if ($LASTEXITCODE -ne 0) { throw 'mcp 编译失败' }
+
+          Write-Host "=== musicvideo ==="
+          cargo build @common -p musicvideo-editor --bin mimageviewer-musicvideo
+          if ($LASTEXITCODE -ne 0) { throw 'musicvideo 编译失败' }
+
+          Write-Host "=== browser-host ==="
+          cargo build @common -p mimageviewer-browser-host --bin mimageviewer-browser-host
+          if ($LASTEXITCODE -ne 0) { throw 'browser-host 编译失败' }
+
+          Pop-Location
+
+      - name: 10. 组装便携版目录并打 zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $profile = "${{ inputs.profile }}"
+          $target = "upstream\target-portable\$profile"
+          $ref = "${{ inputs.upstream_ref }}" -replace '[^\w.\-]', '_'
+          $pkg = "dist\mImageViewer_zh-CN_portable_$ref"
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          New-Item -ItemType Directory -Force "$pkg\vcrt" | Out-Null
+
+          # 二进制（core 改名为 mimageviewer.exe，和上游 loose-deps 布局一致）
+          Copy-Item "$target\mimageviewer-core.exe"        "$pkg\mimageviewer.exe"
+          Copy-Item "$target\mimageviewer-remote.exe"      "$pkg\"
+          Copy-Item "$target\mimageviewer-epub-pdf.exe"    "$pkg\"
+          Copy-Item "$target\mimageviewer-mcp.exe"         "$pkg\"
+          Copy-Item "$target\mimageviewer-musicvideo.exe"  "$pkg\"
+          Copy-Item "$target\mimageviewer-browser-host.exe" "$pkg\"
+
+          # 原生依赖（loose DLL）
+          foreach ($dll in @('avcodec-61.dll','avformat-61.dll','avutil-59.dll','avfilter-10.dll','swscale-8.dll','swresample-5.dll')) {
+            Copy-Item "upstream\vendor\ffmpeg\bin\$dll" $pkg
+          }
+          Copy-Item 'upstream\vendor\pdfium\bin\pdfium.dll' $pkg
+          Copy-Item 'upstream\vendor\ort\onnxruntime.dll' $pkg
+          Copy-Item 'upstream\vendor\ort\onnxruntime_providers_shared.dll' $pkg
+          Copy-Item 'upstream\vendor\susie-worker\mimageviewer-susie32.exe' $pkg
+
+          # CRT（根目录 + vcrt\ 两份，和上游一致）
+          foreach ($dll in @('msvcp140.dll','msvcp140_1.dll','vcruntime140.dll','vcruntime140_1.dll')) {
+            Copy-Item "upstream\vendor\vcrt\$dll" $pkg
+            Copy-Item "upstream\vendor\vcrt\$dll" "$pkg\vcrt"
+          }
+
+          # 许可证 / 说明
+          foreach ($lic in @('UNRAR-LICENSE.txt','LIBRAW-LICENSE.txt','YUNET-LICENSE.txt','PDFIUM-LICENSE.txt',
+                             'LIBAVIF-LICENSE.txt','DAV1D-LICENSE.txt','LIBYUV-LICENSE.txt','ZLIB-LICENSE.txt',
+                             'LIBJPEG-TURBO-LICENSE.txt','LICENSE')) {
+            if (Test-Path "upstream\$lic") { Copy-Item "upstream\$lic" $pkg }
+          }
+          Copy-Item 'upstream\vendor\ffmpeg\LICENSE.txt' "$pkg\LICENSE-ffmpeg.txt"
+          Copy-Item 'upstream\vendor\egui-wgpu\LICENSE-MIT'    "$pkg\egui-LICENSE-MIT.txt"
+          Copy-Item 'upstream\vendor\egui-wgpu\LICENSE-APACHE' "$pkg\egui-LICENSE-APACHE.txt"
+          Copy-Item 'upstream\installer\readme_portable.txt' "$pkg\readme.txt"
+
+          # 明确不打包：models\、mimageviewer-vlm.exe、mimageviewer-vst3-host.exe、effetune\
+          Write-Host "=== 产物内容 ==="
+          Get-ChildItem $pkg -Recurse | Select-Object -ExpandProperty FullName
+
+          Compress-Archive -Path $pkg -DestinationPath "dist\$($pkg.Split('\')[-1]).zip" -CompressionLevel Optimal
+          Get-ChildItem dist
+
+      - name: 11. 上传产物
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mImageViewer-zh-CN-${{ inputs.upstream_ref }}-${{ inputs.profile }}
+          if-no-files-found: warn
+          path: |
+            dist/*.zip
+            upstream/build/coverage.json
+            upstream/build/coverage.md
+            upstream/translations/untranslated.json
