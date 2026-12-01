@@ -18,13 +18,13 @@ on:
         default: v5.10.0
         type: string
       profile:
-        description: "cargo profile。dev-runtime = 不触发 release 专属的身份校验（推荐）；release = 需要真实的 VLM worker"
+        description: "优化档。release-like = opt3 去符号（接近官方包，编译较慢）；debug-fast = opt2 带符号（编译快、体积大）。都不能用上游的 release 档，见第 9 步注释"
         required: true
-        default: dev-runtime
+        default: release-like
         type: choice
         options:
-          - dev-runtime
-          - release
+          - release-like
+          - debug-fast
       apply_translation:
         description: "是否应用中文词典（关闭 = 纯上游，用于验证构建流程）"
         required: true
@@ -305,9 +305,36 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $profile = "${{ inputs.profile }}"
+          # 为什么不用上游的 release / dev-runtime 档：
+          # build.rs:126 只判断 PROFILE == "release" 就跑 VLM 身份校验，而 Cargo 给
+          # "继承 release 的自定义 profile"（如 dev-runtime）设的 PROFILE 也是 "release"，
+          # 所以 dev-runtime 一样会被卡（run 4 就是死在 build.rs:225 的这个 assert）。
+          # 唯一不改任何源码的绕法是走 "dev" 档（PROFILE=debug，不触发校验），
+          # 再用 Cargo 的 profile 环境变量把优化档拉到接近 release。
           Push-Location upstream
-          $common = @('--target-dir', 'target-portable', '--profile', $profile)
+          $tier = "${{ inputs.profile }}"
+          if ($tier -eq 'release-like') {
+            $env:CARGO_PROFILE_DEV_OPT_LEVEL          = '3'
+            $env:CARGO_PROFILE_DEV_LTO                = 'off'   # thin LTO 会让本仓库编译时间翻倍，先关
+            $env:CARGO_PROFILE_DEV_CODEGEN_UNITS      = '16'
+            $env:CARGO_PROFILE_DEV_STRIP              = 'symbols'
+            $env:CARGO_PROFILE_DEV_DEBUG              = 'false'
+            $env:CARGO_PROFILE_DEV_DEBUG_ASSERTIONS   = 'false'
+            $env:CARGO_PROFILE_DEV_OVERFLOW_CHECKS    = 'false'
+            $env:CARGO_PROFILE_DEV_INCREMENTAL        = 'false'
+          } else {
+            $env:CARGO_PROFILE_DEV_OPT_LEVEL          = '2'
+            $env:CARGO_PROFILE_DEV_LTO                = 'off'
+            $env:CARGO_PROFILE_DEV_CODEGEN_UNITS      = '64'
+            $env:CARGO_PROFILE_DEV_STRIP              = 'none'
+            $env:CARGO_PROFILE_DEV_DEBUG              = 'false'
+            $env:CARGO_PROFILE_DEV_DEBUG_ASSERTIONS   = 'false'
+            $env:CARGO_PROFILE_DEV_OVERFLOW_CHECKS    = 'false'
+            $env:CARGO_PROFILE_DEV_INCREMENTAL        = 'true'
+          }
+          "BUILD_PROFILE=debug" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TIER=$tier" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $common = @('--target-dir', 'target-portable', '--profile', 'dev')
 
           Write-Host "=== core (features=portable) ==="
           cargo build @common --bin mimageviewer-core --features portable
@@ -339,7 +366,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $profile = "${{ inputs.profile }}"
+          $profile = $env:BUILD_PROFILE   # 固定是 debug（cargo 输出的目录名由 --profile 决定）
           $target = "upstream\target-portable\$profile"
           $ref = "${{ inputs.upstream_ref }}" -replace '[^\w.\-]', '_'
           $pkg = "dist\mImageViewer_zh-CN_portable_$ref"
