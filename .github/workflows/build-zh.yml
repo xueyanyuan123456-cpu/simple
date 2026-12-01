@@ -30,6 +30,15 @@ on:
         required: true
         default: true
         type: boolean
+      include_models:
+        description: "是否随包带 AI 模型：none = 不带（体积最小）；upscale = 只带 AI 高清超分的 4 个（约 62 MB）；all = 再加去噪/修复的 2 个（约 121 MB）"
+        required: true
+        default: none
+        type: choice
+        options:
+          - none
+          - upscale
+          - all
 
 permissions:
   contents: read
@@ -84,6 +93,43 @@ jobs:
           Copy-Item -Force tools\apply_translation.py upstream\tools\
           Write-Host "overlay done:"
           Get-ChildItem upstream\translations, upstream\tools | Select-Object FullName
+
+      - name: "3b. 拉取 AI 模型（include_models = none 时跳过）"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 模型在上游仓库里是 Git LFS 对象，这里只取需要的几个文件（按需下载，不整仓 pull）。
+          # 只取"上游自己也会随便携包分发"的模型：上游仓库 models/ 里存在的那几个。
+          # 排除：4x_NMKD-Siax_200k.onnx（仓库里没有，源码里靠本机安装副本）、
+          #        face_detection_yunet_2026may.onnx（仓库里也没有）—— 这两个我们拿不到，故不打包。
+          $mode = "${{ inputs.include_models }}"
+          $upscale = @(
+            'models/realesrgan_x4plus.onnx',
+            'models/realesrgan_x4plus_anime_6b.onnx',
+            'models/realesr_general_x4v3.onnx',
+            'models/realcugan_4x_conservative.onnx'
+          )
+          $extra = @('models/dejpg_realplksr_otf.onnx','models/migan.onnx')
+          $paths = @()
+          if ($mode -eq 'upscale') { $paths = $upscale }
+          elseif ($mode -eq 'all')   { $paths = $upscale + $extra }
+          if ($paths.Count -eq 0) {
+            Write-Host 'include_models = none：本次打包不带 AI 模型'
+            "HAS_MODELS=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            exit 0
+          }
+          git -C upstream lfs install --local
+          git -C upstream lfs pull --include="$($paths -join ',')"
+          New-Item -ItemType Directory -Force upstream\vendor\models | Out-Null
+          foreach ($p in $paths) {
+            $src = Join-Path 'upstream' $p
+            if (-not (Test-Path $src)) { throw "模型文件缺失: $p" }
+            $len = (Get-Item $src).Length
+            if ($len -le 0) { throw "仍是 LFS 指针、未真正下载: $p" }
+            Copy-Item -Force $src 'upstream\vendor\models\'
+            Write-Host ("  {0}  {1:N1} MB" -f (Split-Path $p -Leaf), ($len/1MB))
+          }
+          "HAS_MODELS=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: 4. 准备 Rust 工具链（上游 rust-toolchain.toml 固定 1.100.0）
         shell: pwsh
@@ -202,17 +248,22 @@ jobs:
           Copy-Item target\i686-pc-windows-msvc\release\mimageviewer-susie32.exe vendor\susie-worker\
           Pop-Location
 
-      - name: 6f. 占位文件（只为过 build.rs 的存在性检查；永不进 zip）
+      - name: "6f. 占位文件（只为过 build.rs 的存在性检查；永不进 zip）"
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           # build.rs 在 Windows 目标上无条件要求这些路径存在（portable 只是不 include_bytes!）。
-          # 我们不打包模型 / VLM worker / VST3 host，所以用 0 字节占位让编译通过；
-          # 打包步骤只复制真实存在的文件，占位文件不会被带进产物。
+          # 文件名必须和 build.rs 的 check_vendor_files 一字不差，否则编译期才会报"缺文件"。
+          # 已经拉取到的真模型不会被覆盖（只在不存在时建 0 字节占位）；
+          # 打包步骤只复制非 0 字节的文件，占位永远不会进 zip。
           $stubs = @(
-            'vendor\models\anime_classifier.onnx','vendor\models\dejpg.onnx','vendor\models\lama.onnx',
-            'vendor\models\migan.onnx','vendor\models\realcugan.onnx','vendor\models\realesrgan_x4plus.onnx',
-            'vendor\models\realesrgan_x4plus_anime_6b.onnx','vendor\models\4x_NMKD-Siax_200k.onnx',
+            'vendor\models\realesrgan_x4plus.onnx',
+            'vendor\models\realesrgan_x4plus_anime_6b.onnx',
+            'vendor\models\realesr_general_x4v3.onnx',
+            'vendor\models\realcugan_4x_conservative.onnx',
+            'vendor\models\4x_NMKD-Siax_200k.onnx',
+            'vendor\models\dejpg_realplksr_otf.onnx',
+            'vendor\models\migan.onnx',
             'vendor\models\face_detection_yunet_2026may.onnx',
             'vendor\vlm-worker\mimageviewer-vlm.exe',
             'vendor\vst3-host\mimageviewer-vst3-host.exe'
@@ -222,7 +273,11 @@ jobs:
             New-Item -ItemType Directory -Force (Split-Path -Parent $full) | Out-Null
             if (-not (Test-Path $full)) { New-Item -ItemType File -Path $full | Out-Null }
           }
-          Write-Host '占位文件已就绪（0 字节）'
+          Write-Host '占位检查：'
+          foreach ($p in $stubs) {
+            $full = Join-Path 'upstream' $p
+            Write-Host ("  {0,-52} {1,10} bytes" -f $p, (Get-Item $full).Length)
+          }
 
       - name: 7. 提取待翻译清单（基线，仅统计）
         shell: pwsh
@@ -322,7 +377,35 @@ jobs:
           Copy-Item 'upstream\vendor\egui-wgpu\LICENSE-APACHE' "$pkg\egui-LICENSE-APACHE.txt"
           Copy-Item 'upstream\installer\readme_portable.txt' "$pkg\readme.txt"
 
-          # 明确不打包：models\、mimageviewer-vlm.exe、mimageviewer-vst3-host.exe、effetune\
+          # AI 模型（只有真实下载到、非 0 字节的才复制；include_models=none 时整个 models\ 不出现）
+          $modelSrc = 'upstream\vendor\models'
+          if (Test-Path $modelSrc) {
+            $real = @(Get-ChildItem $modelSrc -Filter *.onnx | Where-Object { $_.Length -gt 0 })
+            if ($real.Count -gt 0) {
+              New-Item -ItemType Directory -Force "$pkg\models" | Out-Null
+              $real | ForEach-Object { Copy-Item $_.FullName "$pkg\models\" }
+              $lines = @(
+                'mImageViewer 简体中文版 —— AI 模型来源',
+                '',
+                ('上游版本：' + $env:UPSTREAM_SHA),
+                '来源：https://github.com/MikageSawatari/mimageviewer 的 models/ 目录（Git LFS），',
+                '与上游官方便携版随包分发的文件相同，未作任何修改。',
+                '',
+                '各模型的原始项目与许可证请以上游 README / 各模型项目页面为准，',
+                '本包不对模型许可证做额外声明。',
+                '',
+                '已包含：'
+              )
+              $real | ForEach-Object { $lines += ('  - ' + $_.Name + ('  ({0:N1} MB)' -f ($_.Length/1MB))) }
+              $lines += ''
+              $lines += '未包含（上游仓库中不存在，需自行放置到本目录才可用）：'
+              $lines += '  - 4x_NMKD-Siax_200k.onnx'
+              $lines += '  - face_detection_yunet_2026may.onnx'
+              $lines | Out-File "$pkg\models\模型来源与许可.txt" -Encoding utf8
+            }
+          }
+
+          # 明确不打包：mimageviewer-vlm.exe、mimageviewer-vst3-host.exe、effetune\
           Write-Host "=== 产物内容 ==="
           Get-ChildItem $pkg -Recurse | Select-Object -ExpandProperty FullName
 
@@ -332,7 +415,7 @@ jobs:
       - name: 11. 上传产物
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mImageViewer-zh-CN-${{ inputs.upstream_ref }}-${{ inputs.profile }}
+          name: mImageViewer-zh-CN-${{ inputs.upstream_ref }}-${{ inputs.profile }}-models-${{ inputs.include_models }}
           if-no-files-found: warn
           path: |
             dist/*.zip
