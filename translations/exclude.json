@@ -1,0 +1,10 @@
+{
+  "files": [
+    "src/ui_font_catalog.rs"
+  ],
+  "keys": [
+    "日本.png"
+  ],
+  "allow_suspected": [],
+  "_comment": "files = 完全不扫描不替换的文件；keys = 即使匹配也不替换的具体原文；allow_suspected = 允许替换的疑似逻辑字符串"
+}
