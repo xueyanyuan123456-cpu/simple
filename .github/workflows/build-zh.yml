@@ -168,12 +168,28 @@ jobs:
           Get-ChildItem upstream\vendor\ffmpeg\bin
 
       - name: "6d. vendor: LibRaw / libavif（走上游脚本，源码 + sha256 已由上游固定）"
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          cd upstream
+          $ErrorActionPreference = 'Stop'
+          Push-Location upstream
           bash scripts/setup-libraw.sh
+          if ($LASTEXITCODE -ne 0) { throw 'LibRaw 构建失败' }
+
+          # dav1d 1.5.3 的 include/compat/msvc/stdatomic.h 用了 clang 专有的
+          # __has_include_next；runner 上的 cl 19.52（VS 2026）会报 C7780 而不是当 0 处理。
+          # dav1d 官方支持 clang-cl，所以这里只换编译器（源码、版本、sha256 一律不变），
+          # 不改上游脚本一行。libyuv/libavif 走 CMake 的 VS 生成器，不受 CC 影响。
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path (Join-Path $llvm 'clang-cl.exe'))) {
+            throw 'clang-cl 未找到（C:\Program Files\LLVM\bin\clang-cl.exe）'
+          }
+          $env:PATH = "$llvm;$env:PATH"
+          $env:CC = 'clang-cl'
+          $env:CXX = 'clang-cl'
+          clang-cl --version
           bash scripts/setup-libavif.sh
+          if ($LASTEXITCODE -ne 0) { throw 'libavif/dav1d 构建失败' }
+          Pop-Location
 
       - name: "6e. vendor: 32bit Susie worker（本项目源码编，设备无关）"
         shell: pwsh
