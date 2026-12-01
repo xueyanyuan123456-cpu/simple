@@ -10815,5 +10815,12 @@
  "Ctrl+Shift+Alt+F13 / F14 / F15: パネルを隠す・出す": "Ctrl+Shift+Alt+F13 / F14 / F15: 隐藏・显示面板",
  "自動の判定: 表表紙を切り出しました (綴じ方向: {binding_label})": "自动判定: 已切出表封面 (装订方向: {binding_label})",
  "174×132、★/タグ/全編集状態/チェック/スタック枚数/長さ/メーター、幅優先OFF/ON": "174×132、★/标签/全编辑状态/勾选/栈张数/长度/仪表，宽度优先OFF/ON",
- "古いレコードでシャーという音が楽器の音より高い帯域に多い場合は、そこを削ると減らせることがあります": "旧录制中「沙」声在高于乐器音的频段较多时，削减该处可能减少"
+ "古いレコードでシャーという音が楽器の音より高い帯域に多い場合は、そこを削ると減らせることがあります": "旧录制中「沙」声在高于乐器音的频段较多时，削减该处可能减少",
+ "別ウィンドウモード ON (3D 写真を終了しました: 表示を切り替えました。D キーでもう一度使えます)": "独立窗口模式 ON (已结束 3D 照片: 已切换显示。也可用 D 键再次使用)",
+ "別ウィンドウモード OFF (3D 写真を終了しました: 表示を切り替えました。D キーでもう一度使えます)": "独立窗口模式 OFF (已结束 3D 照片: 已切换显示。也可用 D 键再次使用)",
+ "実際の行全体がScrollAreaのclip内にある: row={row:?}, clip={clip:?}": "实际整行位于 ScrollArea 的 clip 内: row={row:?}, clip={clip:?}",
+ "歌詞固有の LyricsTextBuffer / widget ID / native Undo の描画境界を保つ": "保持歌词固有 LyricsTextBuffer / widget ID / native Undo 的绘制边界",
+ "自動の判定: {action} (型: {layout_label}、綴じ方向: {binding_label})": "自动判定: {action} (类型: {layout_label}、装订方向: {binding_label})",
+ "フォント {font_key}、見積もり量 {required_bytes} / 上限 {budget_bytes} バイト": "字体 {font_key}、估算量 {required_bytes} / 上限 {budget_bytes} 字节",
+ "focused_egui_text_edit_keeps_ctrl_z_for_its_own_undo の低レベル native Undo fixture": "focused_egui_text_edit_keeps_ctrl_z_for_its_own_undo 的低阶 native Undo fixture"
 }
